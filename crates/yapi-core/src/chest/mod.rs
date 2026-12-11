@@ -12,7 +12,7 @@ mod record;
 pub mod startup;
 pub mod wasm;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,9 +22,9 @@ use yapi_ai::auth::lock::{FileLock, LockError, write_atomic};
 use crate::packages::npm::{self, Npm, NpmError, Pinned};
 use crate::settings::Scope;
 use crate::tools::path::{home_dir, resolve_lexically};
-use hash::tree_hash;
+use hash::{FileDigest, file_digests, tree_hash};
 use lock::{Lock, Locked, fresh};
-use manifest::{Entry, Manifest, Section};
+use manifest::{Entry, Manifest, PackageMeta, Section, package_meta};
 use record::{Held, Record, content_hash};
 
 /// Why a chest operation failed.
@@ -136,6 +136,213 @@ pub struct Outdated {
     pub wanted: String,
     /// npm's `latest` version, which may lie outside the range.
     pub latest: Option<String>,
+}
+
+/// File-level diff between the installed canonical copy and the staged
+/// revision for a skill or subagent entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileDiff {
+    /// Files added in the staged revision.
+    pub added: Vec<String>,
+    /// Files removed from the installed copy.
+    pub removed: Vec<String>,
+    /// Files present in both whose content or executable bit changed.
+    pub changed: Vec<String>,
+}
+
+impl FileDiff {
+    /// Whether no files were added, removed, or changed.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+}
+
+/// Capability and event-channel requests discovered for an updated extension.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestDelta {
+    /// Capabilities requested by the new revision that the manifest entry
+    /// does not grant.
+    pub ungranted_capabilities: Vec<String>,
+    /// Capabilities requested by the new revision that the currently installed
+    /// copy did not request.
+    pub new_capabilities: Vec<String>,
+    /// Event channels used by the new revision outside the entry's `events`
+    /// policy.
+    pub outside_event_channels: Vec<String>,
+    /// Event channels used by the new revision that the currently installed
+    /// copy did not declare.
+    pub new_event_channels: Vec<String>,
+}
+
+impl RequestDelta {
+    /// Whether there are no capability or event-channel differences to report.
+    pub fn is_empty(&self) -> bool {
+        self.ungranted_capabilities.is_empty()
+            && self.new_capabilities.is_empty()
+            && self.outside_event_channels.is_empty()
+            && self.new_event_channels.is_empty()
+    }
+}
+
+/// One entry in an update plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedEntry {
+    /// Entry identifier, formatted as `<section>.<name>`.
+    pub id: String,
+    /// Manifest section of the entry.
+    pub section: Section,
+    /// Outcome expected when this entry is applied.
+    pub outcome: Outcome,
+    /// Locked npm version or shortened git commit before updating.
+    pub old_rev: Option<String>,
+    /// Resolved npm version or shortened git commit after updating.
+    pub new_rev: Option<String>,
+    /// Single-tree content hash before updating, when present.
+    pub old_hash: Option<String>,
+    /// Single-tree content hash after updating, when present.
+    pub new_hash: Option<String>,
+    /// Item-level `(name, old_hash, new_hash)` transitions for multi-item
+    /// skill or subagent packages.
+    pub item_hashes: Vec<(String, Option<String>, Option<String>)>,
+    /// File-level diff for skills and subagents.
+    pub files: FileDiff,
+    /// Capability and event-channel deltas for extensions.
+    pub requests: RequestDelta,
+}
+
+impl PlannedEntry {
+    /// Whether this entry changes installed files, revisions, hashes, or
+    /// request state.
+    pub fn has_change(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Installed | Outcome::Replayed | Outcome::Edited | Outcome::Removed
+        ) || self.old_rev != self.new_rev
+            || self.old_hash != self.new_hash
+            || self.item_hashes.iter().any(|(_, old, new)| old != new)
+            || !self.files.is_empty()
+    }
+}
+
+/// Read-only preview of what `chest update` will change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdatePreview {
+    /// Planned entries in manifest order, followed by entries removed from the
+    /// manifest since the last lock.
+    pub entries: Vec<PlannedEntry>,
+    /// Warnings gathered while resolving updates and comparing requests.
+    pub warnings: Vec<String>,
+    /// Informational notices gathered while planning.
+    pub notices: Vec<String>,
+    /// Whether writing the new lock changes `chest.lock` on disk.
+    pub lock_changed: bool,
+}
+
+impl UpdatePreview {
+    /// Whether applying this plan changes installed entries or the lock.
+    pub fn has_changes(&self) -> bool {
+        self.lock_changed
+            || self.entries.iter().any(|entry| {
+                matches!(
+                    entry.outcome,
+                    Outcome::Installed | Outcome::Replayed | Outcome::Edited | Outcome::Removed
+                )
+            })
+    }
+}
+
+/// A staged update ready to inspect and optionally commit via
+/// [`UpdatePlan::apply`]. Dropping without applying cleans up all staged
+/// artifacts and leaves installed copies and the lock untouched.
+pub struct UpdatePlan<'a> {
+    project: &'a mut Project,
+    preview: UpdatePreview,
+    staged: Vec<Staged>,
+    old: Lock,
+    record: Record,
+    record_path: PathBuf,
+    // Keep locks and temporary work directory alive until apply() or Drop.
+    _lock_held: FileLock,
+    _record_held: FileLock,
+    _work: fetch::Work,
+    applied: bool,
+}
+
+impl<'a> UpdatePlan<'a> {
+    /// The planned changes, diffs, warnings, and notices.
+    pub fn preview(&self) -> &UpdatePreview {
+        &self.preview
+    }
+
+    /// Commits the staged update, writes the updated lock, and updates
+    /// `.gitignore` for project manifests.
+    ///
+    /// # Errors
+    /// Returns [`ChestError`] if placing files or writing the lock or record
+    /// fails.
+    pub fn apply(mut self) -> Result<Report, ChestError> {
+        let mut report = Report {
+            entries: Vec::new(),
+            warnings: std::mem::take(&mut self.preview.warnings),
+            notices: std::mem::take(&mut self.preview.notices),
+        };
+        let staged = std::mem::take(&mut self.staged);
+        let old = std::mem::take(&mut self.old);
+        let mut record = std::mem::take(&mut self.record);
+        self.applied = true;
+        self.project.finish_sync(
+            staged,
+            &old,
+            false,
+            &mut record,
+            &self.record_path,
+            &mut report,
+        )?;
+        Ok(report)
+    }
+}
+
+impl Drop for UpdatePlan<'_> {
+    fn drop(&mut self) {
+        if !self.applied {
+            discard(&self.staged);
+        }
+    }
+}
+
+/// Capabilities and event channels that `meta` asks for beyond what `entry`
+/// grants in `manifest`.
+pub fn ungranted_requests(
+    manifest: &Manifest,
+    entry: &Entry,
+    meta: &PackageMeta,
+) -> (Vec<String>, Vec<String>) {
+    let granted = manifest.grants(entry);
+    let missing = meta
+        .capabilities
+        .iter()
+        .filter(|capability| {
+            let cap = capability.as_str();
+            !granted.is_all() && cap != "none" && !granted.covers(cap)
+        })
+        .cloned()
+        .collect();
+    let outside = match (&entry.events, &meta.events) {
+        (Some(policy), Some(asked)) => asked
+            .send
+            .iter()
+            .filter(|channel| !policy.sends(channel))
+            .chain(
+                asked
+                    .receive
+                    .iter()
+                    .filter(|channel| !policy.receives(channel)),
+            )
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    (missing, outside)
 }
 
 /// A package fetched to look at, kept until dropped.
@@ -788,16 +995,39 @@ impl Project {
         let mut record = Record::load(&record_path, &self.root(), &self.file_name());
         // `_work` holds the fetched items until they are placed.
         let (staged, _work) = self
-            .prepare(&mode, &old, &record, npm, progress, &mut report)
+            .prepare(&mode, &old, &record, npm, progress, &mut report, false)
             .await?;
-        let committed = self.commit(
-            &staged,
-            &old,
-            frozen,
-            &mut record,
-            &record_path,
-            &mut report,
-        );
+        if startup {
+            let committed = self.commit(
+                &staged,
+                &old,
+                frozen,
+                &mut record,
+                &record_path,
+                &mut report,
+            );
+            if let Err(err) = committed {
+                discard(&staged);
+                return Err(err);
+            }
+            return Ok(report);
+        }
+        self.finish_sync(staged, &old, frozen, &mut record, &record_path, &mut report)?;
+        Ok(report)
+    }
+
+    /// Commits `staged`, writes the updated lock unless `frozen`, updates
+    /// `.gitignore` for project manifests, and stores the new lock on `self`.
+    fn finish_sync(
+        &mut self,
+        staged: Vec<Staged>,
+        old: &Lock,
+        frozen: bool,
+        record: &mut Record,
+        record_path: &Path,
+        report: &mut Report,
+    ) -> Result<(), ChestError> {
+        let committed = self.commit(&staged, old, frozen, record, record_path, report);
         let occupied = match committed {
             Ok(occupied) => occupied,
             Err(err) => {
@@ -805,22 +1035,10 @@ impl Project {
                 return Err(err);
             }
         };
-        if startup {
-            return Ok(report);
-        }
-        let mut lock = Lock::default();
-        for staged in staged {
-            let Some(record) = staged.record else {
-                continue;
-            };
-            match staged.section {
-                Section::Skills => lock.skills.push(record),
-                Section::Agents => lock.agents.push(record),
-                _ => lock.extensions.push(record),
-            }
-        }
-        let kept = self.held_back(&old, &occupied, &record, &mut report);
-        self.remove_dropped(&old, &kept, &mut record, &record_path, &mut report)?;
+        let lock = build_lock(&staged);
+        let kept = self.held_back(old, &occupied, record, report);
+        self.remove_dropped(old, &kept, record, record_path, report)?;
+        let lock_path = self.lock_path();
         let text = lock.to_toml()?;
         // Frozen installs what the lock pins and never writes it.
         if !frozen && std::fs::read_to_string(&lock_path).ok().as_deref() != Some(text.as_str()) {
@@ -830,7 +1048,108 @@ impl Project {
             self.write_ignore(&occupied)?;
         }
         self.lock = Some(lock);
-        Ok(report)
+        Ok(())
+    }
+
+    /// Stages updates for `names` (or all entries when empty) without writing
+    /// anything to disk, then builds a read-only [`UpdatePreview`] and drops
+    /// all temporary staged files.
+    ///
+    /// # Errors
+    /// Returns [`ChestError`] if fetching, validating folders, or hashing fails.
+    pub async fn preview_update(
+        &self,
+        names: &[String],
+        npm: &mut Npm,
+        progress: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<UpdatePreview, ChestError> {
+        let mut report = Report::default();
+        self.refuse_wide()?;
+        self.path_notices(&mut report);
+        self.check_folders()?;
+        let old = self.read_lock()?.unwrap_or_default();
+        let record_path = Record::path(&self.state, &self.root(), self.scope);
+        let record = Record::load(&record_path, &self.root(), &self.file_name());
+        let (staged, _work) = self
+            .prepare(
+                &Mode::Update(names.to_vec()),
+                &old,
+                &record,
+                npm,
+                progress,
+                &mut report,
+                true,
+            )
+            .await?;
+        let preview = self.build_preview(&staged, &old, &record, &mut report);
+        discard(&staged);
+        preview
+    }
+
+    /// Acquires the lock and record locks, prepares folders, fetches and stages
+    /// updates for `names` (or all entries when empty), and returns an
+    /// [`UpdatePlan`] whose [`UpdatePlan::apply`] commits without re-fetching.
+    ///
+    /// # Errors
+    /// Returns [`ChestError`] if locking, fetching, or validating fails.
+    pub async fn plan_update(
+        &mut self,
+        names: &[String],
+        npm: &mut Npm,
+        progress: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<UpdatePlan<'_>, ChestError> {
+        let mut report = Report::default();
+        self.refuse_wide()?;
+        self.path_notices(&mut report);
+        let lock_path = self.lock_path();
+        let mut waiting = || progress(&waiting_for(&lock_path));
+        let lock_held = hold_lock(&lock_path, &mut waiting).await?;
+        self.lock = self.read_lock()?;
+        let old = self.lock.clone().unwrap_or_default();
+        let record_path = Record::path(&self.state, &self.root(), self.scope);
+        let state = record_path.parent().unwrap_or(&record_path);
+        std::fs::create_dir_all(state).map_err(io(state))?;
+        let mut waiting = || progress(&waiting_for(&record_path));
+        let record_held = hold_lock(&record_path, &mut waiting).await?;
+        self.prepare_folders()?;
+        let record = Record::load(&record_path, &self.root(), &self.file_name());
+        let (staged, work) = self
+            .prepare(
+                &Mode::Update(names.to_vec()),
+                &old,
+                &record,
+                npm,
+                progress,
+                &mut report,
+                false,
+            )
+            .await?;
+        let preview = match self.build_preview(&staged, &old, &record, &mut report) {
+            Ok(preview) => preview,
+            Err(err) => {
+                discard(&staged);
+                return Err(err);
+            }
+        };
+        Ok(UpdatePlan {
+            project: self,
+            preview,
+            staged,
+            old,
+            record,
+            record_path,
+            _lock_held: lock_held,
+            _record_held: record_held,
+            _work: work,
+            applied: false,
+        })
+    }
+
+    /// Validates configured folders and returns the resolved real paths of
+    /// skills, agents, and extension store directories without creating or
+    /// removing anything on disk.
+    fn check_folders(&self) -> Result<Vec<PathBuf>, ChestError> {
+        self.validate_folders(false)
     }
 
     /// Before anything is placed: makes the folders of sections with
@@ -839,6 +1158,29 @@ impl Project {
     /// the staging and previous copies a stopped install left in them or in
     /// the store, when they are inside [`Project::root`].
     fn prepare_folders(&self) -> Result<(), ChestError> {
+        let root = self.root();
+        let homes = self.validate_folders(true)?;
+        for home in &homes {
+            // A folder of a section without entries may link out of the root.
+            if place::within(&root, &home.join("item")).is_err() {
+                continue;
+            }
+            for entry in std::fs::read_dir(home).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let stopped = name.ends_with("-staging") || name.ends_with("-old");
+                if name.starts_with('.') && stopped {
+                    let path = entry.path();
+                    npm::remove_path(&path).map_err(io(&path))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates configured folders for both read-only previews (`create_dirs
+    /// == false`) and installs (`create_dirs == true`, where creating an
+    /// earlier folder lets a symlinked later folder resolve).
+    fn validate_folders(&self, create_dirs: bool) -> Result<Vec<PathBuf>, ChestError> {
         let root = self.root();
         let mut homes: Vec<PathBuf> = Vec::new();
         for section in [Section::Skills, Section::Agents] {
@@ -849,11 +1191,15 @@ impl Project {
             if !self.manifest.section(section).is_empty() {
                 for folder in configured {
                     let path = self.resolve(folder);
-                    // `within` judges an item by its folder.
-                    place::within(&root, &path.join("item"))?;
-                    // A folder that is a link stays one.
-                    if path.symlink_metadata().is_err() {
-                        std::fs::create_dir_all(&path).map_err(io(&path))?;
+                    if create_dirs {
+                        // `within` judges an item by its folder.
+                        place::within(&root, &path.join("item"))?;
+                        // A folder that is a link stays one.
+                        if path.symlink_metadata().is_err() {
+                            std::fs::create_dir_all(&path).map_err(io(&path))?;
+                        }
+                    } else {
+                        within_or_pending_link(&root, &path)?;
                     }
                 }
             }
@@ -878,26 +1224,16 @@ impl Project {
                 }
             }
         }
-        for home in &homes {
-            // A folder of a section without entries may link out of the root.
-            if place::within(&root, &home.join("item")).is_err() {
-                continue;
-            }
-            for entry in std::fs::read_dir(home).into_iter().flatten().flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let stopped = name.ends_with("-staging") || name.ends_with("-old");
-                if name.starts_with('.') && stopped {
-                    let path = entry.path();
-                    npm::remove_path(&path).map_err(io(&path))?;
-                }
-            }
-        }
-        Ok(())
+        Ok(homes)
     }
 
     /// Fetches and stages each entry that needs it, and keeps the others as
     /// they are, with the work folder that holds what it fetched. On
     /// failure, removes what it staged.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal staging helper shares plan_update and sync parameters"
+    )]
     async fn prepare(
         &self,
         mode: &Mode,
@@ -906,6 +1242,7 @@ impl Project {
         npm: &mut Npm,
         progress: &mut (dyn FnMut(&str) + Send),
         report: &mut Report,
+        stage_in_work: bool,
     ) -> Result<(Vec<Staged>, fetch::Work), ChestError> {
         if let Mode::Update(names) = mode
             && let Some(unknown) = names
@@ -999,7 +1336,10 @@ impl Project {
             // Fresh and missing replays. Anything else resolves anew.
             let resolve = !fresh || named;
             progress(&format!("Installing {}...", target.id));
-            match self.stage(&target, resolve, npm, &mut work).await {
+            match self
+                .stage(&target, resolve, npm, &mut work, stage_in_work)
+                .await
+            {
                 Ok(mut next) => {
                     let id = &next.id;
                     let warnings = next.warnings.drain(..);
@@ -1047,6 +1387,7 @@ impl Project {
         resolve: bool,
         npm: &mut Npm,
         work: &mut fetch::Work,
+        stage_in_work: bool,
     ) -> Result<Staged, ChestError> {
         let Target {
             section,
@@ -1149,7 +1490,24 @@ impl Project {
         let content = if section == Section::Extensions {
             let dir = self.store().join(name);
             place::within(&self.root(), &dir)?;
-            let staging = npm::stage(&dir)?;
+            let staging = match stage_in_work {
+                true => {
+                    if dir
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                    {
+                        return Err(NpmError::Refused(format!(
+                            "Refusing to install through the link {}",
+                            dir.display()
+                        ))
+                        .into());
+                    }
+                    let staging = work.path();
+                    std::fs::create_dir_all(&staging).map_err(io(&staging))?;
+                    staging
+                }
+                false => npm::stage(&dir)?,
+            };
             let built = self
                 .build_extension(entry, replay, &package, &staging, npm, &mut record)
                 .await;
@@ -2019,6 +2377,427 @@ impl Project {
             root,
             _work: Some(work),
         })
+    }
+
+    /// Builds an [`UpdatePreview`] from `staged`, `old`, and `record`,
+    /// including file diffs for skills/subagents and capability/event deltas
+    /// for extensions.
+    fn build_preview(
+        &self,
+        staged: &[Staged],
+        old: &Lock,
+        record: &Record,
+        report: &mut Report,
+    ) -> Result<UpdatePreview, ChestError> {
+        let mut entries = Vec::new();
+        for staged in staged {
+            let name = entry_name(&staged.id);
+            let old_locked = old
+                .section(staged.section)
+                .iter()
+                .find(|locked| locked.name == name);
+            let new_locked = staged.record.as_ref();
+            let (any_edited, item_edited) =
+                self.will_leave_edited(staged.section, &staged.content, record);
+            let outcome = match any_edited {
+                true => Outcome::Edited,
+                false => staged.outcome,
+            };
+            let old_rev = old_locked.and_then(short_rev);
+            let new_rev = new_locked.and_then(short_rev);
+            let old_hash = old_locked.and_then(|locked| locked.hash.clone());
+            let new_hash = new_locked.and_then(|locked| locked.hash.clone());
+            let item_hashes = item_hashes_diff(old_locked, new_locked);
+            let files = match (&staged.content, outcome) {
+                (Content::Items(items), _) if outcome != Outcome::Unchanged => self
+                    .diff_skill_or_agent(
+                        staged.section,
+                        items,
+                        &item_edited,
+                        old_locked,
+                        new_locked,
+                    )?,
+                _ => FileDiff::default(),
+            };
+            let requests = if staged.section == Section::Extensions {
+                self.extension_request_delta(name, staged, old_locked, &mut report.warnings)
+            } else {
+                RequestDelta::default()
+            };
+            entries.push(PlannedEntry {
+                id: staged.id.clone(),
+                section: staged.section,
+                outcome,
+                old_rev,
+                new_rev,
+                old_hash,
+                new_hash,
+                item_hashes,
+                files,
+                requests,
+            });
+        }
+        for section in [Section::Skills, Section::Agents, Section::Extensions] {
+            for old_locked in old.section(section) {
+                if self
+                    .manifest
+                    .section(section)
+                    .contains_key(&old_locked.name)
+                {
+                    continue;
+                }
+                let id = format!("{}.{}", section.key(), old_locked.name);
+                let files = if section == Section::Extensions {
+                    FileDiff::default()
+                } else {
+                    self.diff_removed_entry(section, old_locked, record)
+                };
+                entries.push(PlannedEntry {
+                    id,
+                    section,
+                    outcome: Outcome::Removed,
+                    old_rev: short_rev(old_locked),
+                    new_rev: None,
+                    old_hash: old_locked.hash.clone(),
+                    new_hash: None,
+                    item_hashes: item_hashes_diff(Some(old_locked), None),
+                    files,
+                    requests: RequestDelta::default(),
+                });
+            }
+        }
+        let next_lock = build_lock(staged);
+        let next_text = next_lock.to_toml()?;
+        let lock_changed =
+            std::fs::read_to_string(self.lock_path()).ok().as_deref() != Some(next_text.as_str());
+        Ok(UpdatePreview {
+            entries,
+            warnings: std::mem::take(&mut report.warnings),
+            notices: std::mem::take(&mut report.notices),
+            lock_changed,
+        })
+    }
+
+    /// Checks whether any target of `content` was modified on disk since chest
+    /// placed it (so `commit` will leave it untouched as `Outcome::Edited`).
+    fn will_leave_edited(
+        &self,
+        section: Section,
+        content: &Content,
+        record: &Record,
+    ) -> (bool, Vec<bool>) {
+        match content {
+            Content::Items(items) => {
+                let Ok(folders) = self.folders(section) else {
+                    return (false, vec![false; items.len()]);
+                };
+                let item_edited: Vec<bool> = items
+                    .iter()
+                    .map(|(name, _, _)| {
+                        folders.iter().any(|folder| {
+                            let target = folder.join(name);
+                            target.symlink_metadata().is_ok()
+                                && record.held(&target) == Held::Modified
+                        })
+                    })
+                    .collect();
+                let any = item_edited.iter().any(|edited| *edited);
+                (any, item_edited)
+            }
+            Content::Store { dir, .. } => {
+                let edited = dir.symlink_metadata().is_ok() && record.held(dir) == Held::Modified;
+                (edited, Vec::new())
+            }
+            Content::Nothing => (false, Vec::new()),
+        }
+    }
+
+    /// Computes file-level additions, removals, and modifications between the
+    /// currently installed canonical copy and staged `items`.
+    fn diff_skill_or_agent(
+        &self,
+        section: Section,
+        items: &[(String, PathBuf, String)],
+        item_edited: &[bool],
+        old_locked: Option<&Locked>,
+        new_locked: Option<&Locked>,
+    ) -> Result<FileDiff, ChestError> {
+        let canonical = self.homes(section).into_iter().next();
+        let multi_item = old_locked.is_some_and(|locked| !locked.items.is_empty())
+            || new_locked.is_some_and(|locked| !locked.items.is_empty())
+            || items.len() > 1;
+        let mut old_files = BTreeMap::new();
+        let mut new_files = BTreeMap::new();
+        let mut seen_items = HashSet::new();
+
+        for ((item_name, source, _), &edited) in items.iter().zip(item_edited) {
+            seen_items.insert(item_name.as_str());
+            if edited {
+                continue;
+            }
+            let prefix = multi_item.then_some(item_name.as_str());
+            if let Some(canonical_home) = &canonical {
+                let old_path = canonical_home.join(item_name);
+                collect_disk_digests(&old_path, item_name, prefix, &mut old_files);
+            }
+            collect_source_digests(source, item_name, prefix, &mut new_files)?;
+        }
+
+        if let Some(old_locked) = old_locked
+            && let Some(canonical_home) = &canonical
+        {
+            for (old_item, _) in self.locked_items(section, old_locked) {
+                if seen_items.contains(old_item.as_str()) {
+                    continue;
+                }
+                let prefix = multi_item.then_some(old_item.as_str());
+                let old_path = canonical_home.join(&old_item);
+                collect_disk_digests(&old_path, &old_item, prefix, &mut old_files);
+            }
+        }
+
+        Ok(diff_digest_maps(&old_files, &new_files))
+    }
+
+    /// Computes files that will be removed for an entry dropped from
+    /// `chest.toml`.
+    fn diff_removed_entry(
+        &self,
+        section: Section,
+        old_locked: &Locked,
+        record: &Record,
+    ) -> FileDiff {
+        let Some(canonical_home) = self.homes(section).into_iter().next() else {
+            return FileDiff::default();
+        };
+        let multi_item = !old_locked.items.is_empty();
+        let mut old_files = BTreeMap::new();
+        for (old_item, _) in self.locked_items(section, old_locked) {
+            let old_path = canonical_home.join(&old_item);
+            if old_path.symlink_metadata().is_ok() && record.held(&old_path) == Held::Modified {
+                continue;
+            }
+            let prefix = multi_item.then_some(old_item.as_str());
+            collect_disk_digests(&old_path, &old_item, prefix, &mut old_files);
+        }
+        diff_digest_maps(&old_files, &BTreeMap::new())
+    }
+
+    /// Computes capability and event-channel deltas for a staged extension.
+    fn extension_request_delta(
+        &self,
+        name: &str,
+        staged: &Staged,
+        old_locked: Option<&Locked>,
+        warnings: &mut Vec<String>,
+    ) -> RequestDelta {
+        let Some(entry) = self.manifest.extensions.get(name) else {
+            return RequestDelta::default();
+        };
+        let new_root = match &staged.content {
+            Content::Store { staging, .. } => Some(match &entry.npm {
+                Some(npm_name) => staging.join("node_modules").join(npm_name),
+                None => staging.clone(),
+            }),
+            Content::Nothing if staged.outcome == Outcome::Installed => self.installed_root(name),
+            Content::Items(_) | Content::Nothing => None,
+        };
+        let Some(new_root) = new_root else {
+            return RequestDelta::default();
+        };
+        let new_meta = match package_meta(&new_root) {
+            Ok(meta) => meta,
+            Err(err) => {
+                warnings.push(format!("{}: {err}", staged.id));
+                return RequestDelta::default();
+            }
+        };
+        let old_meta = old_locked
+            .and_then(|_| self.installed_root(name))
+            .and_then(|root| package_meta(&root).ok());
+        compute_request_delta(&self.manifest, entry, old_meta.as_ref(), &new_meta)
+    }
+}
+
+fn build_lock(staged: &[Staged]) -> Lock {
+    let mut lock = Lock::default();
+    for staged in staged {
+        let Some(record) = staged.record.clone() else {
+            continue;
+        };
+        match staged.section {
+            Section::Skills => lock.skills.push(record),
+            Section::Agents => lock.agents.push(record),
+            _ => lock.extensions.push(record),
+        }
+    }
+    lock
+}
+
+fn within_or_pending_link(root: &Path, folder: &Path) -> Result<(), ChestError> {
+    let mut current = folder.to_path_buf();
+    for _ in 0..8 {
+        match place::within(root, &current.join("item")) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let Ok(meta) = current.symlink_metadata() else {
+                    return Err(err);
+                };
+                if !meta.is_symlink() {
+                    return Err(err);
+                }
+                let target = std::fs::read_link(&current).map_err(io(&current))?;
+                let parent = current.parent().unwrap_or(root);
+                current = resolve_lexically(parent, &target);
+            }
+        }
+    }
+    place::within(root, &current.join("item"))
+}
+
+fn entry_name(id: &str) -> &str {
+    id.split_once('.').map_or(id, |(_, name)| name)
+}
+
+fn short_rev(locked: &Locked) -> Option<String> {
+    locked
+        .commit
+        .as_deref()
+        .map(|commit| commit[..commit.len().min(12)].to_owned())
+        .or_else(|| locked.version.clone())
+}
+
+fn item_hashes_diff(
+    old: Option<&Locked>,
+    new: Option<&Locked>,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut items: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    if let Some(old) = old {
+        for item in &old.items {
+            items.entry(item.name.clone()).or_default().0 = Some(item.hash.clone());
+        }
+    }
+    if let Some(new) = new {
+        for item in &new.items {
+            items.entry(item.name.clone()).or_default().1 = Some(item.hash.clone());
+        }
+    }
+    items
+        .into_iter()
+        .map(|(name, (old, new))| (name, old, new))
+        .collect()
+}
+
+fn display_path(item_name: &str, prefix: Option<&str>, relative: &str) -> String {
+    match (prefix, relative.is_empty()) {
+        (Some(prefix), true) => prefix.to_owned(),
+        (Some(prefix), false) => format!("{prefix}/{relative}"),
+        (None, true) => item_name.to_owned(),
+        (None, false) => relative.to_owned(),
+    }
+}
+
+fn collect_disk_digests(
+    path: &Path,
+    item_name: &str,
+    prefix: Option<&str>,
+    out: &mut BTreeMap<String, FileDigest>,
+) {
+    let Ok(metadata) = path.symlink_metadata() else {
+        return;
+    };
+    if metadata.is_symlink() {
+        return;
+    }
+    let Ok(digests) = file_digests(path) else {
+        return;
+    };
+    for (relative, digest) in digests {
+        out.insert(display_path(item_name, prefix, &relative), digest);
+    }
+}
+
+fn collect_source_digests(
+    path: &Path,
+    item_name: &str,
+    prefix: Option<&str>,
+    out: &mut BTreeMap<String, FileDigest>,
+) -> Result<(), ChestError> {
+    for (relative, digest) in file_digests(path)? {
+        out.insert(display_path(item_name, prefix, &relative), digest);
+    }
+    Ok(())
+}
+
+fn diff_digest_maps(
+    old: &BTreeMap<String, FileDigest>,
+    new: &BTreeMap<String, FileDigest>,
+) -> FileDiff {
+    let mut diff = FileDiff::default();
+    for (path, old_digest) in old {
+        match new.get(path) {
+            None => diff.removed.push(path.clone()),
+            Some(new_digest) if new_digest != old_digest => diff.changed.push(path.clone()),
+            Some(_) => {}
+        }
+    }
+    for path in new.keys() {
+        if !old.contains_key(path) {
+            diff.added.push(path.clone());
+        }
+    }
+    diff
+}
+
+fn compute_request_delta(
+    manifest: &Manifest,
+    entry: &Entry,
+    old_meta: Option<&PackageMeta>,
+    new_meta: &PackageMeta,
+) -> RequestDelta {
+    let (ungranted_capabilities, outside_event_channels) =
+        ungranted_requests(manifest, entry, new_meta);
+    let old_caps: HashSet<&str> = old_meta
+        .map(|meta| meta.capabilities.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let new_capabilities = new_meta
+        .capabilities
+        .iter()
+        .filter(|cap| cap.as_str() != "none" && !old_caps.contains(cap.as_str()))
+        .cloned()
+        .collect();
+    let old_send: HashSet<&str> = old_meta
+        .and_then(|meta| meta.events.as_ref())
+        .map(|events| events.send.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let old_receive: HashSet<&str> = old_meta
+        .and_then(|meta| meta.events.as_ref())
+        .map(|events| events.receive.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut new_event_channels = Vec::new();
+    let mut seen_channels = HashSet::new();
+    if let Some(new_events) = &new_meta.events {
+        let added = new_events
+            .send
+            .iter()
+            .filter(|ch| !old_send.contains(ch.as_str()))
+            .chain(
+                new_events
+                    .receive
+                    .iter()
+                    .filter(|ch| !old_receive.contains(ch.as_str())),
+            );
+        for ch in added {
+            if seen_channels.insert(ch.clone()) {
+                new_event_channels.push(ch.clone());
+            }
+        }
+    }
+    RequestDelta {
+        ungranted_capabilities,
+        new_capabilities,
+        outside_event_channels,
+        new_event_channels,
     }
 }
 

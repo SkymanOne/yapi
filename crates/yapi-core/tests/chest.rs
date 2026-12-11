@@ -21,7 +21,7 @@ use yapi_core::chest::hash::tree_hash;
 use yapi_core::chest::lock::Lock;
 use yapi_core::chest::manifest::{Entry, Section};
 use yapi_core::chest::startup::{file_policies, installed_inputs};
-use yapi_core::chest::{Mode, Outcome, Project, Report};
+use yapi_core::chest::{Mode, Outcome, Project, Report, UpdatePreview};
 use yapi_core::packages::npm::{Npm, Pinned};
 use yapi_core::packages::resolve::ResourceType;
 use yapi_core::packages::resolve_resources;
@@ -1977,4 +1977,206 @@ async fn path_source_notice() {
         project.extension_roots("npm"),
         Some((store.join("npm/node_modules/ext"), store.join("npm")))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_plan_file_diff() {
+    let dir = scratch("plan-diff");
+    let remote = Remote::new(&dir);
+    let c1 = remote.commit(
+        &[
+            ("skills/pdf/SKILL.md", "# pdf 1\n"),
+            ("skills/pdf/old.txt", "old\n"),
+            ("agents/rev.md", "# rev 1\n"),
+        ],
+        "v1",
+    );
+    let pack_dir = dir.join("pack-src");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    let pack_remote = Remote::new(&pack_dir);
+    pack_remote.commit(
+        &[
+            ("skills/one/SKILL.md", "# one 1\n"),
+            ("skills/two/SKILL.md", "# two 1\n"),
+        ],
+        "v1",
+    );
+    let manifest = format!(
+        "[folders]\nskills = [\".agents/skills\"]\nagents = [\".yapi/agents\"]\n\
+         [skills]\npdf = {{ git = \"{0}\", path = \"skills/pdf\" }}\n\
+         pack = {{ git = \"{1}\" }}\n\
+         [agents]\nrev = {{ git = \"{0}\", path = \"agents/rev.md\" }}\n",
+        remote.source, pack_remote.source
+    );
+    let mut project = open(&dir, &manifest);
+    sync(&mut project, Mode::Resolve).await;
+
+    std::fs::remove_file(remote.work.join("skills/pdf/old.txt")).unwrap();
+    git(&remote.work, &["add", "-A"]);
+    let c2 = remote.commit(
+        &[
+            ("skills/pdf/SKILL.md", "# pdf 2\n"),
+            ("skills/pdf/extra/new.md", "# new\n"),
+            ("agents/rev.md", "# rev 2\n"),
+        ],
+        "v2",
+    );
+    std::fs::remove_dir_all(pack_remote.work.join("skills/two")).unwrap();
+    git(&pack_remote.work, &["add", "-A"]);
+    pack_remote.commit(
+        &[
+            ("skills/one/SKILL.md", "# one 2\n"),
+            ("skills/three/SKILL.md", "# three 2\n"),
+        ],
+        "v2",
+    );
+
+    let mut npm = Npm::new(HashMap::new());
+    let lock_before = read(&project.lock_path());
+    let preview: UpdatePreview = project
+        .preview_update(&[], &mut npm, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(preview.has_changes());
+    assert_eq!(read(&project.lock_path()), lock_before);
+    assert_eq!(
+        read(&dir.join("project/.agents/skills/pdf/SKILL.md")),
+        "# pdf 1\n"
+    );
+    assert!(dir.join("project/.agents/skills/pdf/old.txt").exists());
+    assert!(dir.join("project/.agents/skills/two").exists());
+
+    let pdf = preview
+        .entries
+        .iter()
+        .find(|e| e.id == "skills.pdf")
+        .unwrap();
+    assert_eq!(pdf.outcome, Outcome::Installed);
+    assert_eq!(pdf.old_rev.as_deref(), Some(&c1[..12]));
+    assert_eq!(pdf.new_rev.as_deref(), Some(&c2[..12]));
+    assert_ne!(pdf.old_hash, pdf.new_hash);
+    assert_eq!(pdf.files.added, ["extra/new.md"]);
+    assert_eq!(pdf.files.changed, ["SKILL.md"]);
+    assert_eq!(pdf.files.removed, ["old.txt"]);
+
+    let rev = preview
+        .entries
+        .iter()
+        .find(|e| e.id == "agents.rev")
+        .unwrap();
+    assert_eq!(rev.files.changed, ["rev.md"]);
+    assert!(rev.files.added.is_empty() && rev.files.removed.is_empty());
+
+    let pack = preview
+        .entries
+        .iter()
+        .find(|e| e.id == "skills.pack")
+        .unwrap();
+    assert_eq!(pack.files.added, ["three/SKILL.md"]);
+    assert_eq!(pack.files.changed, ["one/SKILL.md"]);
+    assert_eq!(pack.files.removed, ["two/SKILL.md"]);
+
+    let plan = project
+        .plan_update(&[], &mut npm, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(plan.preview(), &preview);
+    let report = plan.apply().unwrap();
+    assert_eq!(
+        outcomes(&report),
+        [
+            ("skills.pdf", Outcome::Installed),
+            ("skills.pack", Outcome::Installed),
+            ("agents.rev", Outcome::Installed),
+        ]
+    );
+    assert_eq!(
+        read(&dir.join("project/.agents/skills/pdf/SKILL.md")),
+        "# pdf 2\n"
+    );
+    assert!(!dir.join("project/.agents/skills/pdf/old.txt").exists());
+    assert!(!dir.join("project/.agents/skills/two").exists());
+    assert!(dir.join("project/.agents/skills/three/SKILL.md").exists());
+
+    let again = project
+        .preview_update(&[], &mut npm, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(!again.has_changes());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_plan_capability_delta() {
+    let dir = scratch("plan-caps");
+    let remote = Remote::new(&dir);
+    let v1_pkg = json!({
+        "name": "tool",
+        "pi": {"extensions": ["./index.ts"]},
+        "yapi": {
+            "capabilities": ["fs"],
+            "events": {"send": ["tool:a"], "receive": []}
+        }
+    });
+    remote.commit(
+        &[
+            ("package.json", &v1_pkg.to_string()),
+            ("index.ts", "export default () => 1;\n"),
+        ],
+        "v1",
+    );
+    let manifest = format!(
+        "[extensions]\ntool = {{ git = \"{}\", capabilities = [\"fs\"], events = {{ send = [\"tool:a\"], receive = [] }} }}\n",
+        remote.source
+    );
+
+    // Preview before any install creates nothing inside `.yapi/chest`.
+    let mut project = open(&dir, &manifest);
+    let mut npm = Npm::new(HashMap::new());
+    let fresh = project
+        .preview_update(&[], &mut npm, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(fresh.has_changes());
+    assert!(!dir.join("project/.yapi/chest").exists());
+
+    sync(&mut project, Mode::Resolve).await;
+
+    let v2_pkg = json!({
+        "name": "tool",
+        "pi": {"extensions": ["./index.ts"]},
+        "yapi": {
+            "capabilities": ["fs", "net"],
+            "events": {"send": ["tool:a", "tool:b"], "receive": ["secret:x"]}
+        }
+    });
+    remote.commit(
+        &[
+            ("package.json", &v2_pkg.to_string()),
+            ("index.ts", "export default () => 2;\n"),
+        ],
+        "v2",
+    );
+
+    let lock_before = read(&project.lock_path());
+    let plan = project
+        .plan_update(&[], &mut npm, &mut |_| {})
+        .await
+        .unwrap();
+    let entry = &plan.preview().entries[0];
+    assert_eq!(entry.requests.new_capabilities, ["net"]);
+    assert_eq!(entry.requests.ungranted_capabilities, ["net"]);
+    assert_eq!(entry.requests.new_event_channels, ["tool:b", "secret:x"]);
+    assert_eq!(
+        entry.requests.outside_event_channels,
+        ["tool:b", "secret:x"]
+    );
+
+    // Dropping without `apply` removes staging dirs and preserves disk and lock.
+    drop(plan);
+    assert_eq!(read(&project.lock_path()), lock_before);
+    assert_eq!(
+        read(&dir.join("project/.yapi/chest/tool/index.ts")),
+        "export default () => 1;\n"
+    );
+    assert!(!dir.join("project/.yapi/chest/.tool-staging").exists());
 }
