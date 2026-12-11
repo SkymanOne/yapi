@@ -1,11 +1,13 @@
 //! `chest init`: a new manifest with folders for the agents found, or a
 //! `[package]` table for a package.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use anyhow::bail;
 use clap::Args;
 use yapi_core::chest::manifest::{ManifestDocument, Package};
+use yapi_core::chest::targets::{self, CustomTarget};
 use yapi_core::settings::Scope;
 use yapi_core::tools::path::home_dir;
 
@@ -32,114 +34,250 @@ pub struct InitArgs {
     pub yes: bool,
 }
 
-/// One agent's folders. A project marker is relative to the project, a
+/// Built-in agent folders. A project marker is relative to the project, a
 /// home marker to the home folder, as are the global folders.
-struct Agent {
+struct BuiltinAgent {
     name: &'static str,
     markers: &'static [&'static str],
-    skills: &'static str,
+    skills: Option<&'static str>,
     agents: Option<&'static str>,
-    home_marker: &'static str,
-    home_skills: &'static str,
+    home_marker: Option<&'static str>,
+    home_skills: Option<&'static str>,
     home_agents: Option<&'static str>,
 }
 
-/// The agents chest knows. Skill folders follow the Agent Skills
-/// locations that skills.sh lists for each agent, subagent folders each
-/// agent's own documentation.
-const AGENTS: [Agent; 7] = [
-    // Agent Skills (Codex, Cursor, Copilot, OpenCode, pi)
-    Agent {
+/// A resolved agent target, built-in or user-defined.
+struct AgentTarget {
+    name: Cow<'static, str>,
+    markers: Vec<Cow<'static, str>>,
+    skills: Option<Cow<'static, str>>,
+    agents: Option<Cow<'static, str>>,
+    home_marker: Option<Cow<'static, str>>,
+    home_skills: Option<Cow<'static, str>>,
+    home_agents: Option<Cow<'static, str>>,
+}
+
+impl From<&BuiltinAgent> for AgentTarget {
+    fn from(builtin: &BuiltinAgent) -> Self {
+        Self {
+            name: Cow::Borrowed(builtin.name),
+            markers: builtin
+                .markers
+                .iter()
+                .map(|marker| Cow::Borrowed(*marker))
+                .collect(),
+            skills: builtin.skills.map(Cow::Borrowed),
+            agents: builtin.agents.map(Cow::Borrowed),
+            home_marker: builtin.home_marker.map(Cow::Borrowed),
+            home_skills: builtin.home_skills.map(Cow::Borrowed),
+            home_agents: builtin.home_agents.map(Cow::Borrowed),
+        }
+    }
+}
+
+impl From<CustomTarget> for AgentTarget {
+    fn from(custom: CustomTarget) -> Self {
+        Self {
+            name: Cow::Owned(custom.name),
+            markers: custom.markers.into_iter().map(Cow::Owned).collect(),
+            skills: custom.skills.map(Cow::Owned),
+            agents: custom.agents.map(Cow::Owned),
+            home_marker: custom.home_marker.map(Cow::Owned),
+            home_skills: custom.home_skills.map(Cow::Owned),
+            home_agents: custom.home_agents.map(Cow::Owned),
+        }
+    }
+}
+
+/// The built-in agents chest knows. Skill folders follow the Agent Skills
+/// locations that skills.sh and APM list for each agent, subagent folders
+/// each agent's own documentation.
+const AGENTS: [BuiltinAgent; 16] = [
+    // Agent Skills first so index 0 remains the shared `.agents/skills` fallback.
+    BuiltinAgent {
         name: "Agent Skills",
         markers: &[".agents"],
-        skills: ".agents/skills",
+        skills: Some(".agents/skills"),
         agents: None,
-        home_marker: ".agents",
-        home_skills: ".agents/skills",
+        home_marker: Some(".agents"),
+        home_skills: Some(".agents/skills"),
         home_agents: None,
     },
-    // Claude Code
-    Agent {
+    BuiltinAgent {
+        name: "Amp",
+        markers: &[".amp"],
+        skills: Some(".agents/skills"),
+        agents: None,
+        home_marker: Some(".config/amp"),
+        home_skills: Some(".config/agents/skills"),
+        home_agents: None,
+    },
+    BuiltinAgent {
         name: "Claude Code",
         markers: &[".claude"],
-        skills: ".claude/skills",
+        skills: Some(".claude/skills"),
         agents: Some(".claude/agents"),
-        home_marker: ".claude",
-        home_skills: ".claude/skills",
+        home_marker: Some(".claude"),
+        home_skills: Some(".claude/skills"),
         home_agents: Some(".claude/agents"),
     },
-    // Codex
-    Agent {
+    BuiltinAgent {
+        name: "Cline",
+        markers: &[".cline", ".clinerules"],
+        skills: Some(".agents/skills"),
+        agents: None,
+        home_marker: Some(".cline"),
+        home_skills: Some(".agents/skills"),
+        home_agents: None,
+    },
+    BuiltinAgent {
         name: "Codex",
         markers: &[".codex"],
-        skills: ".agents/skills",
+        skills: Some(".agents/skills"),
         agents: Some(".codex/agents"),
-        home_marker: ".codex",
-        home_skills: ".agents/skills",
+        home_marker: Some(".codex"),
+        home_skills: Some(".agents/skills"),
         home_agents: Some(".codex/agents"),
     },
-    // Cursor
-    Agent {
+    BuiltinAgent {
+        name: "Continue",
+        markers: &[".continue"],
+        skills: Some(".continue/skills"),
+        agents: None,
+        home_marker: Some(".continue"),
+        home_skills: Some(".continue/skills"),
+        home_agents: None,
+    },
+    BuiltinAgent {
         name: "Cursor",
         markers: &[".cursor"],
-        skills: ".agents/skills",
+        skills: Some(".agents/skills"),
         agents: Some(".cursor/agents"),
-        home_marker: ".cursor",
-        home_skills: ".cursor/skills",
+        home_marker: Some(".cursor"),
+        home_skills: Some(".cursor/skills"),
         home_agents: Some(".cursor/agents"),
     },
-    // GitHub Copilot
-    Agent {
+    BuiltinAgent {
+        name: "Gemini CLI",
+        markers: &[".gemini", "GEMINI.md"],
+        skills: Some(".agents/skills"),
+        agents: None,
+        home_marker: Some(".gemini"),
+        home_skills: Some(".gemini/skills"),
+        home_agents: None,
+    },
+    BuiltinAgent {
         name: "GitHub Copilot",
         markers: &[".github/agents", ".github/copilot-instructions.md"],
-        skills: ".agents/skills",
+        skills: Some(".agents/skills"),
         agents: Some(".github/agents"),
-        home_marker: ".copilot",
-        home_skills: ".copilot/skills",
+        home_marker: Some(".copilot"),
+        home_skills: Some(".copilot/skills"),
         home_agents: Some(".copilot/agents"),
     },
-    // OpenCode
-    Agent {
+    BuiltinAgent {
+        name: "Kiro",
+        markers: &[".kiro"],
+        skills: Some(".kiro/skills"),
+        agents: Some(".kiro/agents"),
+        home_marker: Some(".kiro"),
+        home_skills: Some(".kiro/skills"),
+        home_agents: Some(".kiro/agents"),
+    },
+    BuiltinAgent {
         name: "OpenCode",
         markers: &[".opencode"],
-        skills: ".agents/skills",
+        skills: Some(".agents/skills"),
         agents: Some(".opencode/agent"),
-        home_marker: ".config/opencode",
-        home_skills: ".config/opencode/skills",
+        home_marker: Some(".config/opencode"),
+        home_skills: Some(".config/opencode/skills"),
         home_agents: Some(".config/opencode/agent"),
     },
-    // yapi
-    Agent {
+    BuiltinAgent {
+        name: "Roo Code",
+        markers: &[".roo"],
+        skills: Some(".roo/skills"),
+        agents: None,
+        home_marker: Some(".roo"),
+        home_skills: Some(".roo/skills"),
+        home_agents: None,
+    },
+    BuiltinAgent {
+        name: "Warp",
+        markers: &[".warp"],
+        skills: Some(".agents/skills"),
+        agents: None,
+        home_marker: Some(".warp"),
+        home_skills: Some(".agents/skills"),
+        home_agents: None,
+    },
+    BuiltinAgent {
+        name: "Windsurf",
+        markers: &[".windsurf"],
+        skills: Some(".windsurf/skills"),
+        agents: None,
+        home_marker: Some(".codeium/windsurf"),
+        home_skills: Some(".codeium/windsurf/skills"),
+        home_agents: None,
+    },
+    BuiltinAgent {
         name: "yapi",
         markers: &[".yapi"],
-        skills: ".agents/skills",
+        skills: Some(".agents/skills"),
         agents: Some(".yapi/agents"),
-        home_marker: ".yapi",
-        home_skills: ".agents/skills",
+        home_marker: Some(".yapi"),
+        home_skills: Some(".agents/skills"),
         home_agents: Some(YAPI_HOME_AGENTS),
     },
+    BuiltinAgent {
+        name: "Zed",
+        markers: &[".zed"],
+        skills: Some(".agents/skills"),
+        agents: None,
+        home_marker: Some(".config/zed"),
+        home_skills: Some(".agents/skills"),
+        home_agents: None,
+    },
 ];
+
+/// Merges built-in agent targets with custom entries from `~/.chest/targets.toml`
+/// or `CHEST_TARGETS`. A custom target sharing a built-in name replaces it.
+fn load_targets() -> anyhow::Result<Vec<AgentTarget>> {
+    let mut targets: Vec<AgentTarget> = AGENTS.iter().map(AgentTarget::from).collect();
+    for custom in targets::load_custom()? {
+        let entry = AgentTarget::from(custom);
+        if let Some(existing) = targets.iter_mut().find(|known| known.name == entry.name) {
+            *existing = entry;
+        } else {
+            targets.push(entry);
+        }
+    }
+    Ok(targets)
+}
 
 /// The folders on offer for one kind, in table order without repeats, each
 /// with the agents that read it, and which of them belong to a detected
 /// agent.
-fn offered(
+fn offered<'a>(
+    targets: &'a [AgentTarget],
     scope: Scope,
     base: &Path,
-    pick: impl Fn(&Agent, Scope) -> Option<&'static str>,
-) -> (Vec<(String, Vec<&'static str>)>, Vec<usize>) {
-    let mut folders: Vec<(String, Vec<&'static str>)> = Vec::new();
+    pick: impl Fn(&'a AgentTarget, Scope) -> Option<&'a str>,
+) -> (Vec<(String, Vec<&'a str>)>, Vec<usize>) {
+    let mut folders: Vec<(String, Vec<&'a str>)> = Vec::new();
     let mut detected = Vec::new();
-    for agent in &AGENTS {
+    for agent in targets {
         let Some(folder) = pick(agent, scope) else {
             continue;
         };
         let folder = match scope {
             Scope::Project => folder.to_owned(),
-            Scope::Global if folder == YAPI_HOME_AGENTS => match yapi_home_agents() {
-                Ok(folder) => folder,
-                Err(_) => continue,
-            },
+            Scope::Global if agent.name == "yapi" && folder == YAPI_HOME_AGENTS => {
+                match yapi_home_agents() {
+                    Ok(folder) => folder,
+                    Err(_) => continue,
+                }
+            }
             Scope::Global => format!("~/{folder}"),
         };
         let index = folders
@@ -149,13 +287,16 @@ fn offered(
                 folders.push((folder, Vec::new()));
                 folders.len() - 1
             });
-        folders[index].1.push(agent.name);
+        folders[index].1.push(agent.name.as_ref());
         let found = match scope {
             Scope::Project => agent
                 .markers
                 .iter()
-                .any(|marker| base.join(marker).exists()),
-            Scope::Global => home_dir().join(agent.home_marker).exists(),
+                .any(|marker| base.join(marker.as_ref()).exists()),
+            Scope::Global => agent
+                .home_marker
+                .as_deref()
+                .is_some_and(|marker| home_dir().join(marker).exists()),
         };
         if found && !detected.contains(&index) {
             detected.push(index);
@@ -245,23 +386,30 @@ pub fn run(target: &Target, args: &InitArgs, prompt: &Prompt) -> anyhow::Result<
     let mut document = if exists {
         ManifestDocument::parse(&crate::read(target)?, target.scope)?
     } else {
+        let targets = if args.skills.is_none() || args.agents.is_none() {
+            load_targets()?
+        } else {
+            Vec::new()
+        };
         let skills = match args.skills.clone() {
             Some(skills) => skills,
             None => {
-                let (folders, found) = offered(target.scope, &base, |agent, scope| match scope {
-                    Scope::Project => Some(agent.skills),
-                    Scope::Global => Some(agent.home_skills),
-                });
+                let (folders, found) =
+                    offered(&targets, target.scope, &base, |agent, scope| match scope {
+                        Scope::Project => agent.skills.as_deref(),
+                        Scope::Global => agent.home_skills.as_deref(),
+                    });
                 choose(prompt, "skills", &folders, (found, vec![0]))?
             }
         };
         let agents = match args.agents.clone() {
             Some(agents) => agents,
             None => {
-                let (folders, found) = offered(target.scope, &base, |agent, scope| match scope {
-                    Scope::Project => agent.agents,
-                    Scope::Global => agent.home_agents,
-                });
+                let (folders, found) =
+                    offered(&targets, target.scope, &base, |agent, scope| match scope {
+                        Scope::Project => agent.agents.as_deref(),
+                        Scope::Global => agent.home_agents.as_deref(),
+                    });
                 // Without an agent found, subagents go where yapi reads them.
                 let yapi = match target.scope {
                     Scope::Project => Ok(".yapi/agents".to_owned()),

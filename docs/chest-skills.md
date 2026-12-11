@@ -41,12 +41,40 @@ chest installs only skills that are folders with a `SKILL.md`. It skips or refus
 | Agent | Found by | Skills | Subagents |
 |---|---|---|---|
 | Agent Skills (Codex, Cursor, Copilot, OpenCode, Pi) | `.agents` | `.agents/skills` | |
+| Amp | `.amp` | `.agents/skills` | |
 | Claude Code | `.claude` | `.claude/skills` | `.claude/agents` |
+| Cline | `.cline` or `.clinerules` | `.agents/skills` | |
 | Codex | `.codex` | `.agents/skills` | `.codex/agents` |
+| Continue | `.continue` | `.continue/skills` | |
 | Cursor | `.cursor` | `.agents/skills` | `.cursor/agents` |
+| Gemini CLI | `.gemini` or `GEMINI.md` | `.agents/skills` | |
 | GitHub Copilot | `.github/agents` or `.github/copilot-instructions.md` | `.agents/skills` | `.github/agents` |
+| Kiro | `.kiro` | `.kiro/skills` | `.kiro/agents` |
 | OpenCode | `.opencode` | `.agents/skills` | `.opencode/agent` |
+| Roo Code | `.roo` | `.roo/skills` | |
+| Warp | `.warp` | `.agents/skills` | |
+| Windsurf | `.windsurf` | `.windsurf/skills` | |
 | yapi | `.yapi` | `.agents/skills` | `.yapi/agents` |
+| Zed | `.zed` | `.agents/skills` | |
+
+Under `-g`, each agent uses its global folder under `~`, such as `~/.config/agents/skills` for Amp, `~/.gemini/skills` for Gemini CLI, `~/.codeium/windsurf/skills` for Windsurf, and `~/.kiro/skills` and `~/.kiro/agents` for Kiro.
+
+### Custom targets
+
+Define your own targets or override built-in ones in `~/.chest/targets.toml`, or set `CHEST_TARGETS` to another TOML file:
+
+```toml
+[[target]]
+name = "Acme"
+markers = [".acme"]
+skills = ".acme/skills"
+agents = ".acme/agents"
+home_marker = ".config/acme"
+home_skills = ".config/acme/skills"
+home_agents = ".config/acme/agents"
+```
+
+All paths are relative to the project folder, or to `~` for `home_*` keys. When `name` matches a built-in target, the custom entry replaces it.
 
 At a terminal, `chest init` lists the folders of each kind with the agents that read them, and ticks the ones it found. When you tick two or more folders of a kind, it asks which one holds the copy and lists that one first. Then it shows a summary and asks before it writes `chest.toml`. With both `--skills` and `--agents`, it asks nothing and writes the file at once. Without a terminal, or with `--yes`, it takes the ticked folders. When it finds no agent, skills go to `.agents/skills` and subagents to `.yapi/agents`. `--skills`, `--agents` and `--store` set the folders directly.
 

@@ -217,7 +217,7 @@ fn init_detects_agents() {
     // the copy, and lists that one first.
     let mut pty = pty(&scratch, &["--manifest", "chest.pty.toml", "init"]);
     expect(&pty, 30, "Where should skills go?");
-    expect(&pty, 1, "(read by Agent Skills, Codex, Cursor");
+    expect(&pty, 1, "(read by Agent Skills, Amp, Cline");
     pty.write("\r").unwrap();
     expect(&pty, 10, "● .agents/skills");
     pty.write(DOWN).unwrap();
@@ -1846,5 +1846,203 @@ fn chest_check_mismatch() {
         text(&failed).contains("not a component"),
         "{}",
         text(&failed)
+    );
+}
+
+#[test]
+fn init_extended_targets() {
+    let project_cases: &[(&[&str], &str, Option<&str>)] = &[
+        (&[".amp"], "[\".agents/skills\"]", None),
+        (&[".cline"], "[\".agents/skills\"]", None),
+        (&[".clinerules"], "[\".agents/skills\"]", None),
+        (&[".continue"], "[\".continue/skills\"]", None),
+        (&[".gemini"], "[\".agents/skills\"]", None),
+        (&["GEMINI.md"], "[\".agents/skills\"]", None),
+        (&[".kiro"], "[\".kiro/skills\"]", Some("[\".kiro/agents\"]")),
+        (&[".roo"], "[\".roo/skills\"]", None),
+        (&[".warp"], "[\".agents/skills\"]", None),
+        (&[".windsurf"], "[\".windsurf/skills\"]", None),
+        (&[".zed"], "[\".agents/skills\"]", None),
+    ];
+    for (idx, (markers, expected_skills, expected_agents)) in project_cases.iter().enumerate() {
+        let scratch = scratch(&format!("ext-proj-{idx}"));
+        for marker in *markers {
+            if marker.ends_with(".md") {
+                write(&scratch.project.join(marker), "");
+            } else {
+                std::fs::create_dir_all(scratch.project.join(marker)).unwrap();
+            }
+        }
+        ok(&scratch, &["init", "--yes"]);
+        let manifest = read(&scratch.project.join("chest.toml"));
+        assert!(
+            manifest.contains(&format!("skills = {expected_skills}\n")),
+            "markers={markers:?}\n{manifest}"
+        );
+        match expected_agents {
+            Some(agents) => assert!(
+                manifest.contains(&format!("agents = {agents}\n")),
+                "markers={markers:?}\n{manifest}"
+            ),
+            None => assert!(
+                manifest.contains("agents = [\".yapi/agents\"]\n"),
+                "markers={markers:?}\n{manifest}"
+            ),
+        }
+    }
+
+    // Multiple agents sharing `.agents/skills` deduplicate in table order.
+    let multi = scratch("ext-dedup");
+    for marker in [".gemini", ".kiro", ".warp", ".windsurf"] {
+        std::fs::create_dir_all(multi.project.join(marker)).unwrap();
+    }
+    ok(&multi, &["init", "--yes"]);
+    let manifest = read(&multi.project.join("chest.toml"));
+    assert!(
+        manifest
+            .contains("skills = [\".agents/skills\", \".kiro/skills\", \".windsurf/skills\"]\n")
+            && manifest.contains("agents = [\".kiro/agents\"]\n"),
+        "{manifest}"
+    );
+
+    let global_cases: &[(&str, &str, Option<&str>)] = &[
+        (".config/amp", "[\"~/.config/agents/skills\"]", None),
+        (".cline", "[\"~/.agents/skills\"]", None),
+        (".continue", "[\"~/.continue/skills\"]", None),
+        (".gemini", "[\"~/.gemini/skills\"]", None),
+        (
+            ".kiro",
+            "[\"~/.kiro/skills\"]",
+            Some("[\"~/.kiro/agents\"]"),
+        ),
+        (".roo", "[\"~/.roo/skills\"]", None),
+        (".warp", "[\"~/.agents/skills\"]", None),
+        (
+            ".codeium/windsurf",
+            "[\"~/.codeium/windsurf/skills\"]",
+            None,
+        ),
+        (".config/zed", "[\"~/.agents/skills\"]", None),
+    ];
+    for (idx, (home_marker, expected_skills, expected_agents)) in global_cases.iter().enumerate() {
+        let scratch = scratch(&format!("ext-glob-{idx}"));
+        std::fs::create_dir_all(scratch.home.join(home_marker)).unwrap();
+        ok(&scratch, &["-g", "init", "--yes"]);
+        let manifest = read(&scratch.home.join(".chest/chest.toml"));
+        assert!(
+            manifest.contains(&format!("skills = {expected_skills}\n")),
+            "home_marker={home_marker}\n{manifest}"
+        );
+        match expected_agents {
+            Some(agents) => assert!(
+                manifest.contains(&format!("agents = {agents}\n")),
+                "home_marker={home_marker}\n{manifest}"
+            ),
+            None => assert!(
+                manifest.contains("agents = [\"~/.yapi/agent/agents\"]\n"),
+                "home_marker={home_marker}\n{manifest}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn init_custom_targets() {
+    let scratch = scratch("custom-targets");
+    let remote = skill_remote(&scratch);
+    let custom_toml = r#"
+[[target]]
+name = "Acme"
+markers = [".acme"]
+skills = ".acme/skills"
+agents = ".acme/agents"
+home_marker = ".config/acme"
+home_skills = ".config/acme/skills"
+home_agents = ".config/acme/agents"
+"#;
+    write(&scratch.home.join(".chest/targets.toml"), custom_toml);
+    std::fs::create_dir_all(scratch.project.join(".acme")).unwrap();
+    ok(&scratch, &["init", "--yes"]);
+    let manifest = read(&scratch.project.join("chest.toml"));
+    assert!(
+        manifest.contains("skills = [\".acme/skills\"]\nagents = [\".acme/agents\"]\n"),
+        "{manifest}"
+    );
+    ok(
+        &scratch,
+        &[
+            "add",
+            &format!("{}@v1", remote.source),
+            "--path",
+            "skills/pdf",
+        ],
+    );
+    assert_eq!(
+        read(&scratch.project.join(".acme/skills/pdf/SKILL.md")),
+        "# pdf\n"
+    );
+
+    // Global detection uses `home_marker`, `home_skills` and `home_agents`.
+    std::fs::create_dir_all(scratch.home.join(".config/acme")).unwrap();
+    ok(&scratch, &["-g", "init", "--yes"]);
+    let global_manifest = read(&scratch.home.join(".chest/chest.toml"));
+    assert!(
+        global_manifest.contains(
+            "skills = [\"~/.config/acme/skills\"]\nagents = [\"~/.config/acme/agents\"]\n"
+        ),
+        "{global_manifest}"
+    );
+
+    // `CHEST_TARGETS` overrides `~/.chest/targets.toml` and can replace a built-in target.
+    let override_path = scratch.dir.join("override-targets.toml");
+    write(
+        &override_path,
+        r#"
+[[target]]
+name = "Claude Code"
+markers = [".claude"]
+skills = ".claude/custom-skills"
+agents = ".claude/agents"
+"#,
+    );
+    std::fs::remove_file(scratch.project.join("chest.toml")).unwrap();
+    std::fs::create_dir_all(scratch.project.join(".claude")).unwrap();
+    let override_str = override_path.to_str().unwrap();
+    let overridden = chest(
+        &scratch,
+        &["init", "--yes"],
+        &[("CHEST_TARGETS", override_str)],
+    );
+    assert!(overridden.status.success(), "{}", text(&overridden));
+    let overridden_manifest = read(&scratch.project.join("chest.toml"));
+    assert!(
+        overridden_manifest.contains("skills = [\".claude/custom-skills\"]\n"),
+        "{overridden_manifest}"
+    );
+
+    // Missing explicit CHEST_TARGETS or invalid relative paths fail cleanly.
+    std::fs::remove_file(scratch.project.join("chest.toml")).unwrap();
+    let missing = chest(
+        &scratch,
+        &["init", "--yes"],
+        &[("CHEST_TARGETS", "/no/such/targets.toml")],
+    );
+    assert_eq!(missing.status.code(), Some(1), "{}", text(&missing));
+
+    let bad_path = scratch.dir.join("bad-targets.toml");
+    write(
+        &bad_path,
+        "[[target]]\nname = \"Bad\"\nskills = \"../escape\"\n",
+    );
+    let bad = chest(
+        &scratch,
+        &["init", "--yes"],
+        &[("CHEST_TARGETS", bad_path.to_str().unwrap())],
+    );
+    assert_eq!(bad.status.code(), Some(1), "{}", text(&bad));
+    assert!(
+        text(&bad).contains("must be a clean relative path"),
+        "{}",
+        text(&bad)
     );
 }

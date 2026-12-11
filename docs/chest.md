@@ -87,7 +87,7 @@ chest install
 
 The other pages in this part each cover one task:
 
-- [Share skills and subagents](chest-skills.md) covers the folders chest fills for each agent.
+- [Share skills and subagents](chest-skills.md) covers the folders chest fills for each agent, including custom targets.
 - [Run yapi extensions](chest-extensions.md) covers capabilities, events and what yapi loads.
 - [Lock, verify and update packages](chest-lock.md) covers reproducible installs and CI.
 - [Environments, global packages and patches](chest-environments.md) covers more than one manifest and local work on a package.
