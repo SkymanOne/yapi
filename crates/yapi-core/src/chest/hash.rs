@@ -1,5 +1,6 @@
 //! The content hash chest locks for each installed entry.
 
+use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +8,55 @@ use aws_lc_rs::digest::{Context, SHA256};
 use yapi_types::time::hex;
 
 use super::{ChestError, invalid, io};
+
+/// One regular file's executable bit and SHA-256 content digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileDigest {
+    pub(crate) executable: bool,
+    pub(crate) sha256: [u8; 32],
+}
+
+/// Every regular file under `root` mapped from its `/`-separated UTF-8 relative
+/// path (empty string when `root` itself is a file) to its executable bit and
+/// SHA-256 content digest, skipping `.git` and failing on any symbolic link.
+pub(crate) fn file_digests(root: &Path) -> Result<BTreeMap<String, FileDigest>, ChestError> {
+    let metadata = root.symlink_metadata().map_err(io(root))?;
+    if metadata.is_symlink() {
+        return Err(refused(root));
+    }
+    let mut files = Vec::new();
+    if metadata.is_dir() {
+        collect(root, "", &mut files)?;
+    } else {
+        files.push((String::new(), root.to_path_buf()));
+    }
+    let mut digests = BTreeMap::new();
+    let mut buffer = vec![0; 64 * 1024];
+    for (relative, path) in files {
+        let metadata = path.symlink_metadata().map_err(io(&path))?;
+        let mut file = std::fs::File::open(&path).map_err(io(&path))?;
+        let mut contents = Context::new(&SHA256);
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => contents.update(&buffer[..read]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(io(&path)(err)),
+            }
+        }
+        let digest = contents.finish();
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(digest.as_ref());
+        digests.insert(
+            relative,
+            FileDigest {
+                executable: executable(&metadata),
+                sha256,
+            },
+        );
+    }
+    Ok(digests)
+}
 
 /// The content hash of the package tree at `root`, as `sha256-<hex>`.
 ///
@@ -19,38 +69,15 @@ use super::{ChestError, invalid, io};
 /// Fails on any symbolic link, `root` included, and on a path that is not
 /// UTF-8.
 pub fn tree_hash(root: &Path) -> Result<String, ChestError> {
-    let metadata = root.symlink_metadata().map_err(io(root))?;
-    if metadata.is_symlink() {
-        return Err(refused(root));
-    }
-    let mut files = Vec::new();
-    if metadata.is_dir() {
-        collect(root, "", &mut files)?;
-    } else {
-        files.push((String::new(), root.to_path_buf()));
-    }
-    files.sort();
     let mut context = Context::new(&SHA256);
-    let mut buffer = vec![0; 64 * 1024];
-    for (relative, path) in files {
-        let metadata = path.symlink_metadata().map_err(io(&path))?;
+    for (relative, entry) in file_digests(root)? {
         context.update(relative.as_bytes());
         context.update(b"\0");
-        context.update(if executable(&metadata) { b"x" } else { b"-" });
+        context.update(if entry.executable { b"x" } else { b"-" });
         // The raw 32-byte digest, not its hex form. The scheme is modelled on
         // APM's native-bundle hash, but chest does not aim to match APM's
         // output.
-        let mut file = std::fs::File::open(&path).map_err(io(&path))?;
-        let mut contents = Context::new(&SHA256);
-        loop {
-            match file.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => contents.update(&buffer[..read]),
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(err) => return Err(io(&path)(err)),
-            }
-        }
-        context.update(contents.finish().as_ref());
+        context.update(&entry.sha256);
     }
     Ok(format!("sha256-{}", hex(context.finish().as_ref())))
 }
