@@ -37,7 +37,9 @@ skills.review  1.2.0  (latest 2.0.0 is outside its range)
 
 To move to it, change the entry's `version` and run `chest install`.
 
-`chest update` moves the named entries, or all of them, to the versions `chest outdated` lists, installs them and writes the lock. A path extension shows as `unchanged` even after its files change, since yapi loads it from its source. A copy that someone edited stays as it is while the lock moves on, and its entry shows as `edited`.
+`chest update` builds a plan first, showing each changed entry's old and new version or commit, content hash changes, a file diff summary for skills and subagents (files added, changed and removed), and any new or ungranted capability and event-channel requests. At a terminal it asks to apply the plan unless `--yes` is given. Without a terminal nothing is applied unless `--yes` is passed, so CI scripts must pass `--yes` or use `chest update --dry-run` to inspect the plan and exit without changing anything.
+
+A path extension shows as `unchanged` even after its files change, since yapi loads it from its source. A copy that someone edited stays as it is while the lock moves on, and its entry shows as `edited`.
 
 When an updated extension now requests capabilities or event channels beyond its grants, `chest update` warns and grants nothing more.
 

@@ -19,7 +19,9 @@ use yapi_core::chest::lock::Locked;
 use yapi_core::chest::manifest::{
     Entry, Manifest, ManifestDocument, PackageMeta, Section, package_meta,
 };
-use yapi_core::chest::{Mode, Outcome, Outdated, Project};
+use yapi_core::chest::{
+    Mode, Outcome, Outdated, PlannedEntry, Project, Report, UpdatePreview, ungranted_requests,
+};
 use yapi_core::packages::npm::{self, Npm};
 use yapi_core::settings::Scope;
 use yapi_core::tools::path::home_dir;
@@ -69,6 +71,12 @@ enum Command {
     Update {
         /// The entries to update, all of them when none is given.
         names: Vec<String>,
+        /// Apply updates without asking. Required without a terminal.
+        #[arg(short, long)]
+        yes: bool,
+        /// Show the update plan without changing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// List each entry with its locked version, state and capabilities.
     List,
@@ -144,7 +152,7 @@ fn main() -> ExitCode {
         Command::Add(args) => ("chest add", args.yes),
         Command::Remove { .. } => ("chest remove", false),
         Command::Install { .. } => ("chest install", false),
-        Command::Update { .. } => ("chest update", false),
+        Command::Update { yes, .. } => ("chest update", *yes),
         Command::Import(_) => ("chest import", false),
         _ => ("", true),
     };
@@ -208,6 +216,9 @@ async fn run(cli: Cli, prompt: &Prompt) -> anyhow::Result<ExitCode> {
             true
         }
         Command::Install { .. } if frozen => false,
+        Command::Update { yes, dry_run, .. } if *dry_run || (!*yes && !prompt.interactive()) => {
+            false
+        }
         Command::Add(_)
         | Command::Remove { .. }
         | Command::Update { .. }
@@ -232,9 +243,12 @@ async fn run(cli: Cli, prompt: &Prompt) -> anyhow::Result<ExitCode> {
             sync(&target, mode, &mut npm, prompt).await?;
             prompt.outro("Done");
         }
-        Command::Update { names } => {
-            update(&target, names, &mut npm, prompt).await?;
-            prompt.outro("Done");
+        Command::Update {
+            names,
+            yes,
+            dry_run,
+        } => {
+            return update(&target, names, yes, dry_run, &mut npm, prompt).await;
         }
         Command::List => list(&target)?,
         Command::Outdated => outdated(&target, &mut npm).await?,
@@ -335,6 +349,12 @@ pub async fn sync(
     let report = project
         .sync(mode, npm, &mut |line| spinner.step(line))
         .await?;
+    render_report(&report, &spinner, prompt, "Nothing to install");
+    Ok(project)
+}
+
+/// Prints or draws the outcomes, notices, and warnings in `report`.
+fn render_report(report: &Report, spinner: &prompt::Spinner, prompt: &Prompt, empty_head: &str) {
     let mut counts: Vec<(&str, usize)> = Vec::new();
     let mut lines = Vec::new();
     for (id, outcome) in &report.entries {
@@ -364,7 +384,7 @@ pub async fn sync(
         .map(|(word, count)| format!("{count} {word}"))
         .collect();
     let head = match counts.is_empty() {
-        true => "Nothing to install".to_owned(),
+        true => empty_head.to_owned(),
         false => counts.join(", "),
     };
     spinner.stop(&head, &lines);
@@ -374,7 +394,6 @@ pub async fn sync(
     for warning in &report.warnings {
         prompt.warn(&format!("warning: {warning}"));
     }
-    Ok(project)
 }
 
 /// The mark and word for an outcome in reports.
@@ -423,11 +442,60 @@ async fn remove(target: &Target, name: &str, npm: &mut Npm, prompt: &Prompt) -> 
 async fn update(
     target: &Target,
     names: Vec<String>,
+    yes: bool,
+    dry_run: bool,
     npm: &mut Npm,
     prompt: &Prompt,
-) -> anyhow::Result<()> {
-    let project = sync(target, Mode::Update(names), npm, prompt).await?;
+) -> anyhow::Result<ExitCode> {
+    if dry_run || (!yes && !prompt.interactive()) {
+        let project = open(target)?;
+        let spinner = prompt.spinner(&format!("Checking updates for {}", target.label()));
+        let preview = project
+            .preview_update(&names, npm, &mut |line| spinner.step(line))
+            .await?;
+        if !preview.has_changes() {
+            finish_unchanged_update(&preview, &spinner, prompt);
+            return Ok(ExitCode::SUCCESS);
+        }
+        let plan_lines = format_plan_lines(&preview, if prompt.styled() { Some(20) } else { None });
+        spinner.stop("Update plan ready", &[]);
+        show_plan(&preview, &plan_lines, prompt);
+        if dry_run {
+            if prompt.styled() {
+                prompt.outro("Dry run. Nothing was written.");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        bail!("Pass --yes to apply updates without a terminal, or --dry-run to preview.");
+    }
+
+    let mut project = open(target)?;
+    let spinner = prompt.spinner(&format!("Checking updates for {}", target.label()));
+    let plan = project
+        .plan_update(&names, npm, &mut |line| spinner.step(line))
+        .await?;
+    if !plan.preview().has_changes() {
+        let preview = plan.preview().clone();
+        drop(plan);
+        finish_unchanged_update(&preview, &spinner, prompt);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let plan_lines = format_plan_lines(
+        plan.preview(),
+        if prompt.styled() { Some(20) } else { None },
+    );
+    spinner.stop("Update plan ready", &[]);
+    let warned = show_plan(plan.preview(), &plan_lines, prompt);
+    if !yes {
+        prompt.confirm("Apply these updates?")?;
+    }
+    let apply_spinner = prompt.spinner("Applying updates");
+    let report = plan.apply()?;
+    render_report(&report, &apply_spinner, prompt, "Nothing to update");
     for (name, entry) in &project.manifest.extensions {
+        if warned.contains(&format!("extensions.{name}")) {
+            continue;
+        }
         if let Some(root) = project.installed_root(name) {
             let meta = match package_meta(&root) {
                 Ok(meta) => meta,
@@ -441,41 +509,200 @@ async fn update(
             }
         }
     }
-    Ok(())
+    prompt.outro("Done");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn finish_unchanged_update(preview: &UpdatePreview, spinner: &prompt::Spinner, prompt: &Prompt) {
+    let report = Report {
+        entries: preview
+            .entries
+            .iter()
+            .map(|entry| (entry.id.clone(), entry.outcome))
+            .collect(),
+        warnings: preview.warnings.clone(),
+        notices: preview.notices.clone(),
+    };
+    render_report(&report, spinner, prompt, "Everything is up to date");
+    if preview.entries.is_empty() && !prompt.styled() {
+        say("Everything is up to date.");
+    }
+    prompt.outro("Everything is up to date.");
+}
+
+fn show_plan(
+    preview: &UpdatePreview,
+    lines: &[String],
+    prompt: &Prompt,
+) -> std::collections::HashSet<String> {
+    let mut warned = std::collections::HashSet::new();
+    for notice in &preview.notices {
+        prompt.info(&[format!("note: {notice}")]);
+    }
+    if prompt.styled() {
+        prompt.summary("Update plan", lines);
+    } else {
+        for line in lines {
+            out(line);
+        }
+    }
+    for warning in &preview.warnings {
+        prompt.warn(&format!("warning: {warning}"));
+    }
+    for entry in &preview.entries {
+        if !entry.requests.ungranted_capabilities.is_empty() {
+            warned.insert(entry.id.clone());
+            prompt.warn(&format!(
+                "warning: {} requests capabilities it is not granted: {}. Add them to its `capabilities` to allow them.",
+                entry.id,
+                entry.requests.ungranted_capabilities.join(", ")
+            ));
+        }
+        if !entry.requests.outside_event_channels.is_empty() {
+            warned.insert(entry.id.clone());
+            prompt.warn(&format!(
+                "warning: {} uses event channels outside its `events` lists: {}",
+                entry.id,
+                entry.requests.outside_event_channels.join(", ")
+            ));
+        }
+    }
+    warned
+}
+
+fn short_hash(hash: &str) -> &str {
+    let trimmed = hash.strip_prefix("sha256-").unwrap_or(hash);
+    &trimmed[..trimmed.len().min(12)]
+}
+
+fn format_plan_lines(preview: &UpdatePreview, max_files: Option<usize>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for entry in &preview.entries {
+        if !entry.has_change() {
+            continue;
+        }
+        lines.push(format_entry_header(entry));
+        for (item, old, new) in &entry.item_hashes {
+            if old != new {
+                let change = match (old.as_deref(), new.as_deref()) {
+                    (Some(old), Some(new)) => format!("{} -> {}", short_hash(old), short_hash(new)),
+                    (None, Some(new)) => format!("new {}", short_hash(new)),
+                    (Some(old), None) => format!("{} -> removed", short_hash(old)),
+                    (None, None) => continue,
+                };
+                lines.push(format!("  item {item}: {change}"));
+            }
+        }
+        if !entry.files.is_empty() {
+            lines.extend(format_file_diff(&entry.files, max_files));
+        }
+        if !entry.requests.new_capabilities.is_empty() {
+            lines.push(format!(
+                "  new capabilities: {}",
+                entry.requests.new_capabilities.join(", ")
+            ));
+        }
+        if !entry.requests.ungranted_capabilities.is_empty() {
+            lines.push(format!(
+                "  ungranted capabilities: {}",
+                entry.requests.ungranted_capabilities.join(", ")
+            ));
+        }
+        if !entry.requests.new_event_channels.is_empty() {
+            lines.push(format!(
+                "  new event channels: {}",
+                entry.requests.new_event_channels.join(", ")
+            ));
+        }
+        if !entry.requests.outside_event_channels.is_empty() {
+            lines.push(format!(
+                "  outside event policy: {}",
+                entry.requests.outside_event_channels.join(", ")
+            ));
+        }
+    }
+    lines
+}
+
+fn format_entry_header(entry: &PlannedEntry) -> String {
+    if entry.outcome == Outcome::Removed {
+        return match &entry.old_rev {
+            Some(rev) => format!("{}  {rev} -> removed", entry.id),
+            None => format!("{}  removed", entry.id),
+        };
+    }
+    let mut parts = vec![entry.id.clone()];
+    let rev = match (&entry.old_rev, &entry.new_rev) {
+        (Some(old), Some(new)) if old != new => Some(format!("{old} -> {new}")),
+        (None, Some(new)) => Some(format!("new -> {new}")),
+        (Some(rev), Some(_)) => Some(rev.clone()),
+        _ => None,
+    };
+    if let Some(rev) = rev {
+        parts.push(rev);
+    }
+    let hash = match (&entry.old_hash, &entry.new_hash) {
+        (Some(old), Some(new)) if old != new => {
+            Some(format!("{} -> {}", short_hash(old), short_hash(new)))
+        }
+        (None, Some(new)) => Some(short_hash(new).to_owned()),
+        (Some(old), None) => Some(format!("{} -> none", short_hash(old))),
+        _ => None,
+    };
+    if let Some(hash) = hash {
+        parts.push(hash);
+    }
+    if entry.outcome == Outcome::Edited {
+        parts.push("(edited locally, copy kept)".to_owned());
+    }
+    parts.join("  ")
+}
+
+fn format_file_diff(files: &yapi_core::chest::FileDiff, max_files: Option<usize>) -> Vec<String> {
+    let mut summary = Vec::new();
+    if !files.added.is_empty() {
+        summary.push(format!("+{} added", files.added.len()));
+    }
+    if !files.changed.is_empty() {
+        summary.push(format!("~{} changed", files.changed.len()));
+    }
+    if !files.removed.is_empty() {
+        summary.push(format!("-{} removed", files.removed.len()));
+    }
+    let mut lines = vec![format!("  files: {}", summary.join(", "))];
+    let total = files.added.len() + files.changed.len() + files.removed.len();
+    let entries = files
+        .added
+        .iter()
+        .map(|path| format!("    + {path}"))
+        .chain(files.changed.iter().map(|path| format!("    ~ {path}")))
+        .chain(files.removed.iter().map(|path| format!("    - {path}")));
+    match max_files {
+        Some(limit) if total > limit => {
+            lines.extend(entries.take(limit));
+            lines.push(format!("    ... and {} more", total - limit));
+        }
+        _ => lines.extend(entries),
+    }
+    lines
 }
 
 /// What a package at `meta` asks for beyond what `entry` grants it: one line
 /// for capabilities, one for event channels.
 pub fn requests(manifest: &Manifest, entry: &Entry, meta: &PackageMeta) -> Vec<String> {
-    let granted = manifest.grants(entry);
-    let covered =
-        |capability: &str| granted.is_all() || capability == "none" || granted.covers(capability);
+    let (missing, outside) = ungranted_requests(manifest, entry, meta);
     let mut warnings = Vec::new();
-    let missing: Vec<&str> = meta
-        .capabilities
-        .iter()
-        .map(String::as_str)
-        .filter(|capability| !covered(capability))
-        .collect();
     if !missing.is_empty() {
         warnings.push(format!(
             "requests capabilities it is not granted: {}. Add them to its `capabilities` to allow them.",
             missing.join(", ")
         ));
     }
-    if let (Some(policy), Some(asked)) = (&entry.events, &meta.events) {
-        let unsent = asked.send.iter().filter(|channel| !policy.sends(channel));
-        let unheard = asked
-            .receive
-            .iter()
-            .filter(|channel| !policy.receives(channel));
-        let outside: Vec<&str> = unsent.chain(unheard).map(String::as_str).collect();
-        if !outside.is_empty() {
-            warnings.push(format!(
-                "uses event channels outside its `events` lists: {}",
-                outside.join(", ")
-            ));
-        }
+    if !outside.is_empty() {
+        warnings.push(format!(
+            "uses event channels outside its `events` lists: {}",
+            outside.join(", ")
+        ));
     }
     warnings
 }

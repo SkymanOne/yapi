@@ -979,8 +979,8 @@ fn verify_detects_tamper() {
     let added = read(&manifest) + "\n[extensions]\next = { path = \"../ext\" }\n";
     write(&manifest, &added);
     ok(&scratch, &["install"]);
-    for command in ["install", "update"] {
-        let said = text(&ok(&scratch, &[command]));
+    for args in [&["install"][..], &["update", "--yes"][..]] {
+        let said = text(&ok(&scratch, args));
         for id in ["skills.new", "extensions.ext"] {
             assert!(said.contains(&format!("unchanged  {id}")), "{said}");
         }
@@ -1846,5 +1846,172 @@ fn chest_check_mismatch() {
         text(&failed).contains("not a component"),
         "{}",
         text(&failed)
+    );
+}
+
+#[test]
+fn update_plan_and_consent() {
+    let scratch = scratch("update-plan");
+    let remote = Remote::new(&scratch.dir);
+    remote.commit(
+        &[
+            ("skills/pdf/SKILL.md", "# pdf 1\n"),
+            ("skills/pdf/old.txt", "old\n"),
+        ],
+        "v1",
+    );
+    let c1 = git(&remote.work, &["rev-parse", "HEAD"]);
+    let ext_pkg_v1 = json!({
+        "name": "tool",
+        "pi": {"extensions": ["./index.ts"]},
+        "yapi": {"capabilities": ["fs"]}
+    });
+    let ext_remote_dir = scratch.dir.join("ext-src");
+    std::fs::create_dir_all(&ext_remote_dir).unwrap();
+    let ext_remote = Remote::new(&ext_remote_dir);
+    ext_remote.commit(
+        &[
+            ("package.json", &ext_pkg_v1.to_string()),
+            ("index.ts", "export default () => 1;\n"),
+        ],
+        "v1",
+    );
+
+    init(&scratch);
+    ok(
+        &scratch,
+        &["add", &remote.source, "--path", "skills/pdf", "--yes"],
+    );
+    ok(
+        &scratch,
+        &[
+            "add",
+            &ext_remote.source,
+            "--name",
+            "tool",
+            "--extension",
+            "--grant",
+            "fs",
+            "--yes",
+        ],
+    );
+
+    std::fs::remove_file(remote.work.join("skills/pdf/old.txt")).unwrap();
+    remote.commit(
+        &[
+            ("skills/pdf/SKILL.md", "# pdf 2\n"),
+            ("skills/pdf/notes/guide.md", "# guide\n"),
+        ],
+        "v2",
+    );
+    let c2 = git(&remote.work, &["rev-parse", "HEAD"]);
+    let ext_pkg_v2 = json!({
+        "name": "tool",
+        "pi": {"extensions": ["./index.ts"]},
+        "yapi": {
+            "capabilities": ["fs", "net"],
+            "events": {"send": ["tool:ping"], "receive": []}
+        }
+    });
+    ext_remote.commit(
+        &[
+            ("package.json", &ext_pkg_v2.to_string()),
+            ("index.ts", "export default () => 2;\n"),
+        ],
+        "v2",
+    );
+
+    let lock_before = read(&scratch.project.join("chest.lock"));
+
+    // `--dry-run` prints the full plan (revs, file diff, capability requests)
+    // and leaves files, lock, and staging untouched.
+    let dry = ok(&scratch, &["update", "--dry-run"]);
+    let dry_out = text(&dry);
+    for expected in [
+        &format!("skills.pdf  {} -> {}", &c1[..12], &c2[..12]),
+        "files: +1 added, ~1 changed, -1 removed",
+        "+ notes/guide.md",
+        "~ SKILL.md",
+        "- old.txt",
+        "extensions.tool",
+        "new capabilities: net",
+        "ungranted capabilities: net",
+        "new event channels: tool:ping",
+        "requests capabilities it is not granted: net",
+    ] {
+        assert!(dry_out.contains(expected), "{expected}\n{dry_out}");
+    }
+    assert_eq!(read(&scratch.project.join("chest.lock")), lock_before);
+    assert_eq!(
+        read(&scratch.project.join(".agents/skills/pdf/SKILL.md")),
+        "# pdf 1\n"
+    );
+
+    // Without a terminal, `chest update` without `--yes` prints the plan and
+    // exits 1 without modifying anything.
+    let refused = chest(&scratch, &["update"], &[]);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    let refused_out = text(&refused);
+    assert!(
+        refused_out.contains("files: +1 added, ~1 changed, -1 removed"),
+        "{refused_out}"
+    );
+    assert!(
+        refused_out.contains("Pass --yes to apply updates without a terminal"),
+        "{refused_out}"
+    );
+    assert_eq!(read(&scratch.project.join("chest.lock")), lock_before);
+
+    // At a terminal, declining cancels without writing; confirming applies.
+    let mut pty = self::pty(&scratch, &["update"]);
+    expect(&pty, 30, "Update plan");
+    expect(&pty, 1, "files: +1 added, ~1 changed, -1 removed");
+    expect(&pty, 1, "Apply these updates?");
+    pty.write("n").unwrap();
+    expect(&pty, 10, "Cancelled. Nothing was written.");
+    assert_eq!(exit(pty), 1);
+    assert_eq!(read(&scratch.project.join("chest.lock")), lock_before);
+
+    // Confirming at a terminal applies one entry, leaving the other for `--yes`.
+    let mut pty = self::pty(&scratch, &["update", "pdf"]);
+    expect(&pty, 30, "Update plan");
+    expect(&pty, 1, "Apply these updates?");
+    pty.write("y").unwrap();
+    expect(&pty, 30, "+ installed  skills.pdf");
+    assert_eq!(exit(pty), 0);
+    assert_eq!(
+        read(&scratch.project.join(".agents/skills/pdf/SKILL.md")),
+        "# pdf 2\n"
+    );
+    assert!(!scratch.project.join(".agents/skills/pdf/old.txt").exists());
+    assert!(
+        scratch
+            .project
+            .join(".agents/skills/pdf/notes/guide.md")
+            .exists()
+    );
+
+    // `--yes` applies remaining updates without prompting in non-TTY.
+    let applied = ok(&scratch, &["update", "--yes"]);
+    let applied_out = text(&applied);
+    assert!(
+        applied_out.contains("installed  extensions.tool"),
+        "{applied_out}"
+    );
+    assert!(
+        applied_out.contains("requests capabilities it is not granted: net"),
+        "{applied_out}"
+    );
+    assert_eq!(
+        read(&scratch.project.join(".yapi/chest/tool/index.ts")),
+        "export default () => 2;\n"
+    );
+
+    // When everything is up to date, `chest update` exits 0 cleanly.
+    let up_to_date = ok(&scratch, &["update"]);
+    assert!(
+        text(&up_to_date).contains("unchanged  skills.pdf"),
+        "{}",
+        text(&up_to_date)
     );
 }
